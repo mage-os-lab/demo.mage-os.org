@@ -11,6 +11,11 @@ on:
     - cron: '0 */6 * * *'
   workflow_dispatch:
 
+# Never run two resets against the server at the same time.
+concurrency:
+  group: demo-reset
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -28,15 +33,44 @@ jobs:
       run: |
         ssh-keyscan -H ${{ secrets.SSH_HOST }} >> ~/.ssh/known_hosts
 
+    - name: Build Fresh Code
+      run: |
+        ssh ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} << 'EOF'
+          set -e  # Exit on any error
+
+          # Build next to the live site, so a failed Composer run leaves the demo running.
+          rm -rf demo.mage-os.org.build
+          composer create-project --no-install --no-progress --repository-url=https://repo.mage-os.org/ mage-os/project-community-edition demo.mage-os.org.build
+          cd demo.mage-os.org.build
+
+          # Mage-OS (up to at least 4.1.0) requires predis/predis ^2.0, and Composer 2.9+ refuses every
+          # 2.x release because of these two advisories. Magento only falls back to predis when the
+          # phpredis extension is missing; the server has phpredis, so predis is never loaded.
+          # Remove once https://github.com/mage-os/mageos-magento2/issues/528 is fixed.
+          composer config --json --merge policy.advisories.ignore-id '{"PKSA-f9j7-4qg7-xnh7": "predis is unused, phpredis is installed (mage-os/mageos-magento2#528)", "PKSA-b567-hr8h-6y87": "predis is unused, phpredis is installed (mage-os/mageos-magento2#528)"}'
+
+          composer install --no-progress
+          composer require --no-progress graycore/magento2-cors
+          bin/magento sampledata:deploy
+
+          # The root .htaccess rewrites to pub/ for a docroot at the project root. Here the docroot is
+          # htdocs -> pub, and Apache answers 500 because it doesn't allow RewriteEngine at the root.
+          rm -f .htaccess
+
+          echo "Fresh code built successfully"
+        EOF
+
     - name: Deploy Maintenance Page
       run: |
         ssh ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} << 'EOF'
+          set -e  # Exit on any error
+
           # Clear Varnish cache before deployment
           varnishadm ban req.url "~" ".*" || echo "Varnish cache clear failed, continuing..."
 
-          cd demo.mage-os.org
+          # The fresh code serves the maintenance page until the install has finished.
+          cd demo.mage-os.org.build
 
-          rm htdocs
           mkdir htdocs
           echo '<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Demo Environment - Maintenance</title><style>body{font-family:Arial,sans-serif;text-align:center;padding:50px;background:#f5f5f5}.container{max-width:600px;margin:0 auto;background:white;padding:40px;border-radius:10px;box-shadow:0 2px 10px rgba(0,0,0,0.1)}.logo{font-size:2em;color:#ff6900;margin-bottom:20px}h1{color:#333;margin-bottom:20px}p{color:#666;line-height:1.6}.spinner{border:4px solid #f3f3f3;border-top:4px solid #ff6900;border-radius:50%;width:40px;height:40px;animation:spin 1s linear infinite;margin:20px auto}@keyframes spin{0%{transform:rotate(0deg)}100%{transform:rotate(360deg)}}</style></head><body><div class="container"><h1>We'\''re resetting the demo environment</h1><div class="spinner"></div><p>This process takes approximately 5-10 minutes. Please come back shortly!</p></div><script>setTimeout(()=>location.reload(),30000)</script></body></html>' > htdocs/index.html
           echo 'RewriteEngine On' > htdocs/.htaccess
@@ -44,24 +78,13 @@ jobs:
           echo 'RewriteCond %{REQUEST_FILENAME} !-d' >> htdocs/.htaccess
           echo 'RewriteRule ^(.*)$ index.html [L]' >> htdocs/.htaccess
 
+          # Swap the fresh code in. The previous code is kept until the reset has finished.
+          cd ..
+          rm -rf demo.mage-os.org.previous
+          mv demo.mage-os.org demo.mage-os.org.previous
+          mv demo.mage-os.org.build demo.mage-os.org
+
           echo "Maintenance page deployed"
-        EOF
-
-    - name: Prepare Fresh Environment
-      run: |
-        ssh ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} << 'EOF'
-          set -e  # Exit on any error
-
-          cd demo.mage-os.org
-
-          composer create-project --no-install --no-progress --repository-url=https://repo.mage-os.org/ mage-os/project-community-edition temp
-          mv temp/composer.json .
-          rm -rf composer.lock vendor dev generated var pub app
-          composer install --no-progress
-          composer require --no-progress graycore/magento2-cors
-          rm -rf .htaccess temp
-
-          echo "Environment preparation completed successfully"
         EOF
 
     - name: Clean Database
@@ -94,8 +117,6 @@ jobs:
           set -e  # Exit on any error
 
           cd demo.mage-os.org
-
-          bin/magento sampledata:deploy
 
           bin/magento setup:install \
               --db-host=${{ secrets.DB_HOST }} \
@@ -167,7 +188,13 @@ jobs:
 
           cd demo.mage-os.org
 
-          bin/magento module:disable Magento_TwoFactorAuth
+          # The demo runs without admin 2FA. On Mage-OS 4.x, MageOS_PasskeyAuth depends on
+          # Magento_TwoFactorAuth, so both have to be disabled in the same call.
+          if [ -d vendor/mage-os/module-passkey-auth ]; then
+            bin/magento module:disable Magento_TwoFactorAuth MageOS_PasskeyAuth
+          else
+            bin/magento module:disable Magento_TwoFactorAuth
+          fi
           bin/magento setup:upgrade
           n98-magerun2 design:demo-notice
           bin/magento config:set design/search_engine_robots/default_robots "NOINDEX,NOFOLLOW"
@@ -182,5 +209,21 @@ jobs:
           # Clear Varnish cache after deployment
           varnishadm ban req.url "~" ".*" || echo "Varnish cache clear failed, continuing..."
 
+          rm -rf ../demo.mage-os.org.previous
+
           echo "Mage-OS demo deployment completed successfully"
         EOF
+
+  keepalive:
+    # GitHub disables scheduled workflows in public repositories after 60 days without
+    # repository activity, which stopped the resets on 2026-09-21. Re-enabling the workflow
+    # through the API resets that counter.
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+
+    steps:
+    - name: Keep the schedule enabled
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: gh api --method PUT "repos/${{ github.repository }}/actions/workflows/deploy.yml/enable"
