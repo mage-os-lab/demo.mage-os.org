@@ -214,6 +214,56 @@ jobs:
           echo "Mage-OS demo deployment completed successfully"
         EOF
 
+    # Make the demo readable for AI agents (https://isitagentready.com, mage-os/infrastructure#54).
+    # The site is already live at this point, so a failure here leaves the demo running.
+    - name: Configure Agent Readiness
+      run: |
+        ssh ${{ secrets.SSH_USER }}@${{ secrets.SSH_HOST }} << 'EOF'
+          set -e  # Exit on any error
+
+          cd demo.mage-os.org
+
+          # Purge Varnish on cache flushes and admin saves, not only at the end of a reset.
+          bin/magento setup:config:set --no-interaction --http-cache-hosts=127.0.0.1:8080
+
+          # robots.txt: one group for all crawlers, with Content Signals (https://contentsignals.org).
+          # The sample data isn't meant for search engines (NOINDEX above) or AI training,
+          # but agents may read it to answer questions about Mage-OS.
+          bin/magento config:set design/search_engine_robots/custom_instructions "$(printf '%s\n' \
+              'User-agent: *' \
+              'Content-Signal: search=no, ai-input=yes, ai-train=no' \
+              'Disallow: /checkout/' \
+              'Disallow: /customer/' \
+              'Disallow: /wishlist/' \
+              'Disallow: /sales/' \
+              'Disallow: /sendfriend/')"
+          bin/magento config:set sitemap/search_engines/submission_robots 1
+
+          # The Organization that MageOS_Seo's structured data and MageOS_Aeo's llms.txt describe.
+          n98-magerun2 db:query "INSERT INTO mageos_seo_organization (scope, scope_id, name, url, description, org_type) VALUES ('default', 0, 'Mage-OS Demo Store', 'https://demo.mage-os.org/', 'Demo store of Mage-OS, the community-driven open source ecommerce platform. It runs the latest Mage-OS release with the Luma sample data and is reset every 6 hours. No orders will be fulfilled.', 'Organization')"
+
+          # AI discoverability (MageOS_Aeo): llms.txt, llms-full.txt, llms.jsonl and its AI crawler rules.
+          bin/magento config:set mageos_aeo/llms_txt/enabled 1
+          bin/magento config:set mageos_aeo/llms_txt/full_enabled 1
+          bin/magento config:set mageos_aeo/llms_txt/jsonl_enabled 1
+          bin/magento config:set mageos_aeo/ai_robots/enabled 1
+
+          # Every page is NOINDEX (see above), which the sitemap and the llms documents leave out
+          # by default. Keep search engines out, but list the pages for agents.
+          bin/magento config:set sitemap/generate/mageos_seo_exclude_noindex 0
+          bin/magento config:set mageos_aeo/llms_txt/exclude_noindex 0
+
+          # /sitemap.xml, built by MageOS_Seo's generator and listed in robots.txt.
+          n98-magerun2 db:query "INSERT INTO sitemap (sitemap_filename, sitemap_path, store_id) VALUES ('sitemap.xml', '/', 1)"
+
+          bin/magento cache:flush
+          bin/magento seo:rebuild -g llms -g jsonl -g sitemaps-missing
+
+          varnishadm ban req.url "~" ".*" || echo "Varnish cache clear failed, continuing..."
+
+          echo "Agent readiness configured successfully"
+        EOF
+
   keepalive:
     # GitHub disables scheduled workflows in public repositories after 60 days without
     # repository activity, which stopped the resets on 2026-09-21. Re-enabling the workflow
